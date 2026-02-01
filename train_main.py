@@ -88,8 +88,8 @@ class SUMOCompetitionFramework:
         self.total_demand = 0  # 理论总需求
 
         # DQN训练参数
-        self.state_size = 6  # 状态维度：智能车速度、位置、前车距离、后车距离、当前边缘ID编码、红绿灯状态
-        self.action_size = 5  # 动作：-2, -1, 0, +1, +2 m/s的速度调整
+        self.state_size = 8  # 状态维度：智能车速度、位置、前车距离、后车距离、当前边缘ID编码、红绿灯状态
+        self.action_size = 10  # 动作：-2, -1, 0, +1, +2 m/s的速度调整
         self.gamma = 0.95  # 折扣因子
         self.epsilon = 1.0  # 探索率
         self.epsilon_min = 0.01
@@ -264,7 +264,12 @@ class SUMOCompetitionFramework:
             speed = traci.vehicle.getSpeed(veh_id)
             pos = traci.vehicle.getLanePosition(veh_id)
             edge_id = traci.vehicle.getRoadID(veh_id)
-            edge_index = hash(edge_id) % 10  # 简单编码边缘ID
+            lane_index = traci.vehicle.getLaneIndex(veh_id)
+            route_index = traci.vehicle.getRouteIndex(veh_id)
+
+            # 获取当前路线信息
+            current_route = traci.vehicle.getRoute(veh_id)
+            route_length = len(current_route)
 
             # 周围车辆状态（前车距离、后车距离）
             leader = traci.vehicle.getLeader(veh_id, 100)  # 100米内前车
@@ -272,34 +277,81 @@ class SUMOCompetitionFramework:
             leader_dist = leader[1] if leader else 100.0
             follower_dist = follower[1] if follower else 100.0
 
+            # 周围道路信息（下一个可能的路线选择）
+            next_edges = traci.vehicle.getNextLinks(veh_id)
+            possible_next_edges = len(next_edges) if next_edges else 1
+
             # 红绿灯状态（简化为0-1编码）
             tl_state = 0
             for tl_id in self.available_traffic_lights:
                 if traci.trafficlight.getRedYellowGreenState(tl_id) == 'G':
                     tl_state = 1
 
-            # 标准化状态
+            # 标准化状态 - 扩展维度以包含路线信息
             state = np.array([
                 speed / 20,  # 最大速度假设20m/s
                 pos / 1000,  # 路径长度假设1000m
                 leader_dist / 100,
                 follower_dist / 100,
-                edge_index / 10,
-                tl_state
+                lane_index / 10,  # 车道索引标准化
+                route_index / max(route_length, 1),  # 当前路线进度
+                possible_next_edges / 10,  # 可能的路线分支数
+                tl_state  # 红绿灯状态
             ])
+
+            # 更新状态大小
+            self.state_size = len(state)
             return state
         except:
-            return np.zeros(self.state_size)
+            # 返回默认状态（8维）
+            return np.zeros(8)
 
-    def calculate_reward(self, veh_id, prev_speed):
-        """计算单步奖励（基于速度提升和避免碰撞）"""
+    def calculate_reward(self, veh_id, prev_speed, prev_route_len):
+        """计算单步奖励（基于速度、路线效率和安全性）"""
         try:
             current_speed = traci.vehicle.getSpeed(veh_id)
+            current_pos = traci.vehicle.getLanePosition(veh_id)
+            current_edge = traci.vehicle.getRoadID(veh_id)
+
+            # 获取当前路线
+            current_route = traci.vehicle.getRoute(veh_id)
+            current_route_len = len(current_route)
+
+            # 速度奖励
+            speed_reward = current_speed / 20  # 归一化速度奖励
+
+            # 路线进展奖励 - 基于车辆在路线上的前进
+            route_progress_reward = 0
+            if hasattr(self, 'prev_positions'):
+                if veh_id in self.prev_positions:
+                    old_edge, old_pos = self.prev_positions[veh_id]
+                    if old_edge == current_edge:
+                        # 在同一条边上的位置变化
+                        progress = max(0, current_pos - old_pos)
+                        route_progress_reward = progress / 100  # 标准化
+                    else:
+                        # 更改边表示路线进展
+                        route_progress_reward = 1.0
+            else:
+                self.prev_positions = {}
+
+            # 更新位置记录
+            self.prev_positions[veh_id] = (current_edge, current_pos)
+
+            # 路线优化奖励 - 如果路线变短了，说明可能找到了更优路径
+            route_efficiency_reward = 0
+            if prev_route_len > 0 and current_route_len < prev_route_len:
+                route_efficiency_reward = (prev_route_len - current_route_len) * 0.5
+
+            # 碰撞避免惩罚
             leader = traci.vehicle.getLeader(veh_id, 10)  # 10米内有车则可能碰撞
-            collision_penalty = -50 if leader else 0  # 碰撞惩罚
-            speed_reward = (current_speed - prev_speed) * 2  # 速度提升奖励
-            efficiency_reward = current_speed / 2  # 基础速度奖励
-            return speed_reward + efficiency_reward + collision_penalty
+            collision_penalty = -50 if leader and leader[1] < 5.0 else 0  # 距离小于5米严重惩罚
+
+            # 速度变化平滑性奖励/惩罚
+            speed_change_penalty = abs(current_speed - prev_speed) * -0.1
+
+            total_reward = speed_reward + route_progress_reward + route_efficiency_reward + collision_penalty + speed_change_penalty
+            return total_reward
         except:
             return -10  # 异常惩罚
 
@@ -342,76 +394,44 @@ class SUMOCompetitionFramework:
 
     def apply_control_algorithm(self, step):
         """
-        应用控制优化算法 - 参赛者在此实现自己的算法
-
-        参数:
-            step: 当前仿真步数
-
-        示例算法:
-            - 自适应信号灯控制
-            - 动态路径规划
-            - 车辆速度控制
-            - 交通流优化
-
-        可用的TraCI函数示例:
-            - traci.trafficlight.setPhase(tl_id, phase_index)
-            - traci.trafficlight.setPhaseDuration(tl_id, duration)
-            - traci.vehicle.setSpeed(veh_id, speed)
-            - traci.vehicle.setRoute(veh_id, edge_list)
+        应用控制优化算法 - 集成速度和路线控制
         """
-
-        # ============================================================
-        # 参赛者代码区域开始
-        # ============================================================
-
-        # 示例1: 简单的固定相位时长控制
-        # for tl_id in self.available_traffic_lights:
-        #     current_phase = traci.trafficlight.getPhase(tl_id)
-        #     # 设置固定相位时长为30秒
-        #     traci.trafficlight.setPhaseDuration(tl_id, 30)
-
-        # 示例2: 基于车辆数的自适应信号灯
-        # for tl_id in self.available_traffic_lights:
-        #     # 获取信号灯控制的车道
-        #     controlled_lanes = traci.trafficlight.getControlledLanes(tl_id)
-        #     vehicle_count = sum(traci.lane.getLastStepVehicleNumber(lane)
-        #                        for lane in controlled_lanes)
-        #
-        #     # 根据车辆数动态调整相位
-        #     if vehicle_count > 10:
-        #         traci.trafficlight.setPhaseDuration(tl_id, 45)
-        #     else:
-        #         traci.trafficlight.setPhaseDuration(tl_id, 20)
-
-        # 示例3: 车辆速度控制
-        # vehicle_ids = traci.vehicle.getIDList()
-        # for veh_id in vehicle_ids:
-        #     current_speed = traci.vehicle.getSpeed(veh_id)
-        #     edge_id = traci.vehicle.getRoadID(veh_id)
-        #     # 实现自定义的速度控制逻辑
-
-        # ============================================================
-        # 参赛者代码区域结束
-        # ============================================================
-
         # 获取所有智能网联车（类型为CV）
         all_vehicles = traci.vehicle.getIDList()
         cv_vehicles = [v for v in all_vehicles if traci.vehicle.getTypeID(v) == self.cv_type]
 
         for veh_id in cv_vehicles:
+            # 记录当前状态
+            prev_speed = traci.vehicle.getSpeed(veh_id)
+            current_route = traci.vehicle.getRoute(veh_id)
+            prev_route_len = len(current_route)
+
             # 提取状态
             state = self.get_state(veh_id)
+
             # 选择动作
             action_idx = self.select_action(state)
-            speed_delta = (action_idx - 2)  # 动作映射：0→-2, 1→-1, 2→0, 3→+1, 4→+2
-            prev_speed = traci.vehicle.getSpeed(veh_id)
-            new_speed = max(0, min(prev_speed + speed_delta, traci.vehicle.getMaxSpeed(veh_id)))  # 限制速度范围
 
-            # 执行动作
-            traci.vehicle.setSpeed(veh_id, new_speed)
+            # 将动作分为两部分：速度控制和路线控制
+            # 假设总共10个动作：前5个控制速度，后5个控制路线
+            if self.action_size == 10:  # 如果扩展了动作空间
+                if action_idx < 5:  # 速度控制动作
+                    speed_delta = (action_idx - 2)  # 动作映射：0→-2, 1→-1, 2→0, 3→+1, 4→+2
+                    new_speed = max(0, min(prev_speed + speed_delta, traci.vehicle.getMaxSpeed(veh_id)))
+                    traci.vehicle.setSpeed(veh_id, new_speed)
+                else:  # 路线控制动作
+                    # 尝试重新规划路线（基于当前可用的连接）
+                    self.replan_route(veh_id, action_idx - 5)
+            else:  # 原来的5个速度动作 + 新增路线动作
+                if action_idx < 5:  # 速度控制
+                    speed_delta = (action_idx - 2)
+                    new_speed = max(0, min(prev_speed + speed_delta, traci.vehicle.getMaxSpeed(veh_id)))
+                    traci.vehicle.setSpeed(veh_id, new_speed)
+                else:  # 路线控制动作
+                    self.replan_route(veh_id, action_idx - 5)
 
             # 计算奖励
-            reward = self.calculate_reward(veh_id, prev_speed)
+            reward = self.calculate_reward(veh_id, prev_speed, prev_route_len)
             self.total_reward += reward
 
             # 提取下一状态
@@ -428,6 +448,45 @@ class SUMOCompetitionFramework:
         if self.epsilon > self.epsilon_min:
             self.epsilon *= self.epsilon_decay
 
+    def replan_route(self, veh_id, route_action):
+        """
+        基于动作重新规划路线
+        route_action: 0-4 表示不同的路线选择策略
+        """
+        try:
+            current_edge = traci.vehicle.getRoadID(veh_id)
+            current_route = traci.vehicle.getRoute(veh_id)
+            destination = current_route[-1] if current_route and len(current_route) > 0 else None
+
+            if destination is None:
+                return
+
+            if route_action == 0:  # 不改变路线
+                pass
+            elif route_action == 1:  # 选择最快路径（基于当前交通状况）
+                try:
+                    traci.vehicle.rerouteTraveltime(veh_id, currentTravelTimes=True)
+                except:
+                    pass
+            elif route_action == 2:  # 选择最短路径（基于距离）
+                try:
+                    traci.vehicle.rerouteTraveltime(veh_id, currentTravelTimes=False)
+                except:
+                    pass
+            elif route_action == 3:  # 基于努力值重规划
+                try:
+                    traci.vehicle.rerouteEffort(veh_id)
+                except:
+                    pass
+            elif route_action == 4:  # 使用changeTarget触发自动重规划
+                try:
+                    # 重新设定目标，让SUMO重新计算路线
+                    traci.vehicle.changeTarget(veh_id, destination)
+                except:
+                    pass
+
+        except Exception as e:
+            print(f"路线重规划错误: {e}")
     # ========================================================================
     # 第三部分: 数据收集与统计
     # ========================================================================
@@ -839,7 +898,7 @@ class SUMOCompetitionFramework:
 
 
 if __name__ == "__main__":
-    sumo_cfg = "D:\PyWorkSpace\仿真环境-初赛\sumo.sumocfg"  # 替换为实际配置文件路径
+    sumo_cfg = "./sumo.sumocfg"  # 替换为实际配置文件路径
     framework = SUMOCompetitionFramework(sumo_cfg)
     framework.run_training(episodes=50, use_gui=False)  # 训练50轮，关闭GUI加速训练
 
